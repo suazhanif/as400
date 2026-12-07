@@ -25,6 +25,7 @@ outbound) is logged for audit and troubleshooting.
     'data': [
         'security/as400_security.xml',
         'security/ir.model.access.csv',
+        'views/as400_stock_receipt_views.xml',
         'views/as400_config_views.xml',
         'views/as400_api_log_views.xml',
         'views/account_move_views.xml',

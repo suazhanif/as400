@@ -10,10 +10,9 @@ class AccountAsset(models.Model):
         help='Unique ID of this asset in AS400. Used to match repeated pushes to the same '
              'asset instead of creating duplicates.')
 
-    _sql_constraints = [
-        ('as400_asset_ref_uniq', 'unique(as400_asset_ref)',
-         'This AS400 Asset Reference is already linked to another asset.'),
-    ]
+    _as400_asset_ref_uniq = models.Constraint(
+        'UNIQUE(as400_asset_ref)',
+        'This AS400 Asset Reference is already linked to another asset.')
 
     def _as400_find_by_name(self, model, name, company):
         if not name:
@@ -41,6 +40,52 @@ class AccountAsset(models.Model):
             return self._as400_find_by_name('asset.location', name, company)
         return Location.browse()
 
+    def _as400_find_company_by_code(self, code, warnings):
+        """Odoo company whose 'Legacy HR Company Code' matches the code AS400
+        sent. Returns an empty recordset (and a warning) when there is none."""
+        Company = self.env['res.company'].sudo()
+        code = str(code or '').strip()
+        if not code:
+            return Company.browse()
+        if 'legacy_company_code' not in Company._fields:
+            warnings.append(_('company_code "%s" could not be matched: the Legacy HR Company '
+                              'Code field is not installed on this database.') % code)
+            return Company.browse()
+        company = Company.search([('legacy_company_code', '=ilike', code)], limit=1)
+        if not company:
+            warnings.append(_('company_code "%s" does not match any company\'s Legacy HR '
+                              'Company Code - customer not set from it.') % code)
+        return company
+
+    def _as400_find_department(self, company, code=None, name=None, preferred_company=None):
+        """Department by its Code field. Departments of the company matched
+        from company_code are tried first, then the API-key company's, then
+        shared (no-company) ones. Falls back to the department name."""
+        Department = self.env['hr.department'].sudo()
+        code = str(code or '').strip()
+        if code:
+            company_ids = []
+            if preferred_company:
+                company_ids.append(preferred_company.id)
+            company_ids += [company.id, False]
+            for company_id in company_ids:
+                record = Department.search(
+                    [('code', '=ilike', code), ('company_id', '=', company_id)], limit=1)
+                if record:
+                    return record
+        if name:
+            return self._as400_find_by_name('hr.department', name, company)
+        return Department.browse()
+
+    def _as400_company_code(self):
+        """Legacy HR company code of the company this asset's customer is."""
+        self.ensure_one()
+        Company = self.env['res.company'].sudo()
+        if not self.customer_id or 'legacy_company_code' not in Company._fields:
+            return False
+        company = Company.search([('partner_id', '=', self.customer_id.id)], limit=1)
+        return company.legacy_company_code or False
+
     def _as400_build_payload(self):
         self.ensure_one()
         return {
@@ -50,8 +95,11 @@ class AccountAsset(models.Model):
             'asset_code': self.asset_code,
             'employee_code': self.employee_code,
             'location_code': self.location_code,
+            'company_code': self._as400_company_code(),
             'customer_id': self.customer_id.id or False,
             'customer_name': self.customer_id.name or False,
+            'department_code': self.department_id.code or False,
+            'department_name': self.department_id.name or False,
             'responsible_id': self.responsible_id.id or False,
             'responsible_name': self.responsible_id.name or False,
             'updated_at': fields.Datetime.to_string(self.write_date),
@@ -63,7 +111,8 @@ class AccountAsset(models.Model):
             try:
                 candidate = Partner.browse(int(vals['customer_id']))
             except (ValueError, TypeError):
-                warnings.append(_('customer_id "%s" is not a valid ID - field left empty.') % vals['customer_id'])
+                warnings.append(_('customer_id "%s" is not a valid ID - field left empty.')
+                                % vals['customer_id'])
                 return Partner.browse()
             if candidate.exists():
                 return candidate
@@ -103,7 +152,15 @@ class AccountAsset(models.Model):
         }
         write_vals = {k: v for k, v in write_vals.items() if v is not None}
 
-        customer = self._as400_find_customer(vals, company, warnings)
+        # Customer / Company: company_code (matched on the company's Legacy HR
+        # Company Code) wins; customer_id / customer_name are the fallback.
+        matched_company = self.env['res.company'].browse()
+        customer = self.env['res.partner'].browse()
+        if vals.get('company_code'):
+            matched_company = self._as400_find_company_by_code(vals['company_code'], warnings)
+            customer = matched_company.partner_id
+        if not customer:
+            customer = self._as400_find_customer(vals, company, warnings)
         if customer:
             write_vals['customer_id'] = customer.id
 
@@ -113,12 +170,21 @@ class AccountAsset(models.Model):
             write_vals['location_id'] = location.id
         elif vals.get('location_code') or vals.get('location_name'):
             warnings.append(_('location_id "%s" was not found - field left empty.')
-                             % (vals.get('location_code') or vals.get('location_name')))
+                            % (vals.get('location_code') or vals.get('location_name')))
+
+        # Department: matched on the department's Code field; name is the fallback.
+        department = self._as400_find_department(
+            company, code=vals.get('department_code'), name=vals.get('department_name'),
+            preferred_company=matched_company)
+        if department:
+            write_vals['department_id'] = department.id
+        elif vals.get('department_code') or vals.get('department_name'):
+            warnings.append(_('department_id "%s" was not found - field left empty.')
+                            % (vals.get('department_code') or vals.get('department_name')))
 
         for key, model, field in (
             ('manufacturer_name', 'res.partner', 'manufacturer_id'),
             ('service_provider_name', 'res.partner', 'service_provider_id'),
-            ('department_name', 'hr.department', 'department_id'),
         ):
             name = vals.get(key)
             if not name:

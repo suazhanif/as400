@@ -1,0 +1,99 @@
+<?xml version="1.0" encoding="utf-8"?>
+<odoo>
+
+    <record id="view_as400_stock_receipt_list" model="ir.ui.view">
+        <field name="name">as400.stock.receipt.list</field>
+        <field name="model">as400.stock.receipt</field>
+        <field name="arch" type="xml">
+            <list create="false" edit="false">
+                <field name="delivery_date"/>
+                <field name="delivery_number"/>
+                <field name="lpo_number"/>
+                <field name="material_code"/>
+                <field name="product_id"/>
+                <field name="quantity"/>
+                <field name="quantity_after"/>
+                <field name="location_id" optional="hide"/>
+                <field name="unit_cost" optional="hide"/>
+                <field name="product_created" optional="show"/>
+                <field name="company_id" groups="base.group_multi_company" optional="show"/>
+                <field name="create_date" string="Received On" optional="show"/>
+            </list>
+        </field>
+    </record>
+
+    <record id="view_as400_stock_receipt_form" model="ir.ui.view">
+        <field name="name">as400.stock.receipt.form</field>
+        <field name="model">as400.stock.receipt</field>
+        <field name="arch" type="xml">
+            <form create="false" edit="false">
+                <sheet>
+                    <group>
+                        <group string="Delivery">
+                            <field name="delivery_number"/>
+                            <field name="delivery_date"/>
+                            <field name="lpo_number"/>
+                            <field name="company_id" groups="base.group_multi_company"/>
+                        </group>
+                        <group string="Material">
+                            <field name="material_code"/>
+                            <field name="material_name"/>
+                            <field name="product_id"/>
+                            <field name="product_created"/>
+                            <field name="unit_cost"/>
+                        </group>
+                    </group>
+                    <group string="Stock">
+                        <group>
+                            <field name="location_id"/>
+                            <field name="quantity_before"/>
+                            <field name="quantity"/>
+                            <field name="quantity_after"/>
+                        </group>
+                        <group>
+                            <field name="note"/>
+                            <field name="create_date" string="Received On"/>
+                            <field name="move_ids" widget="many2many_tags"/>
+                        </group>
+                    </group>
+                </sheet>
+            </form>
+        </field>
+    </record>
+
+    <record id="view_as400_stock_receipt_search" model="ir.ui.view">
+        <field name="name">as400.stock.receipt.search</field>
+        <field name="model">as400.stock.receipt</field>
+        <field name="arch" type="xml">
+            <search>
+                <field name="delivery_number"/>
+                <field name="lpo_number"/>
+                <field name="material_code"/>
+                <field name="product_id"/>
+                <filter name="filter_created" string="New Products Created"
+                        domain="[('product_created', '=', True)]"/>
+                <group>
+                    <filter name="group_delivery" string="Delivery Number"
+                            context="{'group_by': 'delivery_number'}"/>
+                    <filter name="group_date" string="Delivery Date"
+                            context="{'group_by': 'delivery_date'}"/>
+                    <filter name="group_product" string="Product"
+                            context="{'group_by': 'product_id'}"/>
+                </group>
+            </search>
+        </field>
+    </record>
+
+    <record id="action_as400_stock_receipt" model="ir.actions.act_window">
+        <field name="name">AS400 Stock Receipts</field>
+        <field name="res_model">as400.stock.receipt</field>
+        <field name="view_mode">list,form</field>
+    </record>
+
+    <menuitem id="menu_as400_receipts_root" name="AS400 Receipts" sequence="95"
+              groups="group_as400_manager"/>
+    <menuitem id="menu_as400_stock_receipt" name="Stock Receipts"
+              parent="menu_as400_receipts_root" action="action_as400_stock_receipt"
+              sequence="10"/>
+
+</odoo>

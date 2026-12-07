@@ -43,10 +43,9 @@ class Ls400Config(models.Model):
         help='Assets last returned to AS400 via GET /api/as400/assets. '
              'The next automatic pull (no date_from/date_to given) starts from here.')
 
-    _sql_constraints = [
-        ('company_uniq', 'unique(company_id)',
-         'Only one AS400 configuration is allowed per company.'),
-    ]
+    _company_uniq = models.Constraint(
+        'UNIQUE(company_id)',
+        'Only one AS400 configuration is allowed per company.')
 
     def action_regenerate_key(self):
         self.ensure_one()

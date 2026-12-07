@@ -11,7 +11,6 @@ DEFAULT_INVOICE_LOOKBACK_DAYS = 35
 DEFAULT_ASSET_LOOKBACK_DAYS = 90
 
 
-
 class As400Controller(http.Controller):
 
     # ------------------------------------------------------------------
@@ -40,11 +39,15 @@ class As400Controller(http.Controller):
         return config, None
 
     def _find_product(self, material_code):
-        Product = request.env['product.product'].sudo()
-        product = Product.search([('as400_material_code', '=', material_code)], limit=1)
+        # active_test=False so an archived product is found (and reported) instead
+        # of silently creating a duplicate; active products win when both exist.
+        Product = request.env['product.product'].sudo().with_context(active_test=False)
+        product = Product.search([('as400_material_code', '=', material_code)],
+                                 order='active desc, id asc', limit=1)
         if not product:
             product = Product.search(['|', ('default_code', '=', material_code),
-                                       ('barcode', '=', material_code)], limit=1)
+                                      ('barcode', '=', material_code)],
+                                     order='active desc, id asc', limit=1)
         return product
 
     def _is_whole_number(self, quantity):
@@ -53,34 +56,196 @@ class As400Controller(http.Controller):
         except (TypeError, ValueError):
             return False
 
-    def _apply_single_stock_update(self, config, company, item):
-        """Applies one {material_code, quantity, location_code, material_name,
-        lpo_number} update. Returns a per-item result dict; never raises - the
-        caller decides whether an individual failure should affect the batch."""
+    def _to_bool(self, value):
+        if isinstance(value, str):
+            return value.strip().lower() in ('1', 'true', 'yes', 'y')
+        return bool(value)
+
+    def _create_product(self, company, item, material_code, name):
+        """Creates a new storable product from an inbound AS400 item.
+        Returns (product, warnings, category_created). Unresolved optional
+        references (unit of measure) are skipped with a warning; a missing
+        category is created."""
+        warnings = []
+        category_created = False
+        vals = {
+            'name': name,
+            'as400_material_code': material_code,
+            'type': 'consu',
+            'is_storable': True,
+            'company_id': company.id,
+            'responsible_id': False,
+        }
+        if item.get('internal_reference'):
+            vals['default_code'] = str(item['internal_reference']).strip()
+        if item.get('barcode'):
+            vals['barcode'] = str(item['barcode']).strip()
+
+        for key, field_name in (('sale_price', 'list_price'), ('cost_price', 'standard_price')):
+            if item.get(key) is not None:
+                try:
+                    vals[field_name] = float(item[key])
+                except (TypeError, ValueError):
+                    warnings.append(f'{key} "{item[key]}" is not a number - ignored.')
+
+        if item.get('category'):
+            categ, category_created = self._get_or_create_category(item['category'])
+            if categ:
+                vals['categ_id'] = categ.id
+
+        if item.get('uom'):
+            uom = request.env['uom.uom'].sudo().search([('name', '=ilike', item['uom'])], limit=1)
+            if uom:
+                vals['uom_id'] = uom.id
+            else:
+                warnings.append(f'uom "{item["uom"]}" was not found - default unit of measure used.')
+
+        product = request.env['product.product'].sudo().with_company(company).create(vals)
+        # Cost is a per-company value: make sure it is stored for this company.
+        if vals.get('standard_price') is not None:
+            product_c = product.with_company(company)
+            if product_c.standard_price != vals['standard_price']:
+                product_c.write({'standard_price': vals['standard_price']})
+        return product, warnings, category_created
+
+    def _update_product_prices(self, product, company, item):
+        """Applies cost_price / sale_price to an EXISTING product whenever they
+        are sent. Returns (warnings, changed). Unchanged values are not written,
+        so no needless revaluation is triggered."""
+        warnings, vals = [], {}
+        for key, field_name in (('sale_price', 'list_price'), ('cost_price', 'standard_price')):
+            if item.get(key) is not None:
+                try:
+                    vals[field_name] = float(item[key])
+                except (TypeError, ValueError):
+                    warnings.append(f'{key} "{item[key]}" is not a number - ignored.')
+        scoped = product.with_company(company)
+        vals = {k: v for k, v in vals.items() if abs((scoped[k] or 0.0) - v) > 1e-6}
+        if vals:
+            scoped.write(vals)
+        return warnings, bool(vals)
+
+    def _get_or_create_category(self, path):
+        """Finds a product category by name or by 'Parent / Child' path and
+        creates whatever is missing. New top-level categories are placed under
+        'All'. Returns (category, created)."""
+        Categ = request.env['product.category'].sudo()
+        parts = [p.strip() for p in str(path).split('/') if p.strip()]
+        root = request.env.ref('product.product_category_all', raise_if_not_found=False)
+        root = root.sudo() if root else Categ
+        if parts and parts[0].lower() == 'all' and root:
+            parts = parts[1:]  # a leading "All" is the root, not a new category
+        if not parts:
+            return root, False
+
+        full = ' / '.join(parts)
+        categ = Categ.search(['|', ('complete_name', '=ilike', full),
+                              ('complete_name', '=ilike', f'All / {full}')], limit=1)
+        if not categ and len(parts) == 1:
+            categ = Categ.search([('name', '=ilike', parts[0])], limit=1)
+        if categ:
+            return categ, False
+
+        parent, created = root, False
+        for name in parts:
+            child = Categ.search([('name', '=ilike', name),
+                                  ('parent_id', '=', parent.id or False)], limit=1)
+            if not child:
+                child = Categ.create({'name': name, 'parent_id': parent.id or False})
+                created = True
+            parent = child
+        return parent, created
+
+    def _apply_single_stock_update(self, config, company, item, create_default=True, defaults=None):
+        """Receives ONE delivery line and ADDS its quantity to stock:
+        {delivery_number, delivery_date, material_code, quantity, ...}.
+        Creates the product when it does not exist yet, records the delivery in
+        as400.stock.receipt, and refuses a delivery line that was already
+        received. Returns a per-item result dict; never raises - the caller
+        decides whether an individual failure should affect the batch."""
+        defaults = defaults or {}
         material_code = item.get('material_code')
         quantity = item.get('quantity')
 
         if not material_code or quantity is None:
             return {'material_code': material_code, 'status': 'error',
                     'error': '"material_code" and "quantity" are required.'}
+        material_code = str(material_code).strip()
 
         if not self._is_whole_number(quantity):
             return {'material_code': material_code, 'status': 'error',
                     'error': f'Quantity must be a whole number (no decimals). Received: {quantity}.'}
-        quantity = int(quantity)
+        quantity = int(float(quantity))
+        if quantity <= 0:
+            return {'material_code': material_code, 'status': 'error',
+                    'error': f'Quantity must be greater than zero - every call adds a delivery to '
+                             f'stock. Received: {quantity}.'}
+
+        delivery_number = str(item.get('delivery_number') or defaults.get('delivery_number') or '').strip()
+        if not delivery_number:
+            return {'material_code': material_code, 'status': 'error',
+                    'error': '"delivery_number" is required.'}
+        raw_date = item.get('delivery_date') or defaults.get('delivery_date')
+        if not raw_date:
+            return {'material_code': material_code, 'status': 'error',
+                    'error': '"delivery_date" is required (format YYYY-MM-DD).'}
+        try:
+            delivery_date = fields.Date.to_date(str(raw_date).strip())
+        except (ValueError, TypeError):
+            delivery_date = None
+        if not delivery_date:
+            return {'material_code': material_code, 'status': 'error',
+                    'error': f'"delivery_date" must be a valid date in the format YYYY-MM-DD. '
+                             f'Received: {raw_date}.'}
+        lpo_number = str(item.get('lpo_number') or defaults.get('lpo_number') or '').strip()
+
+        # The same delivery line must never be added twice (e.g. a retried call).
+        Receipt = request.env['as400.stock.receipt'].sudo()
+        existing = Receipt.search([
+            ('company_id', '=', company.id),
+            ('delivery_number', '=', delivery_number),
+            ('material_code', '=', material_code),
+            ('lpo_number', '=', lpo_number),
+        ], limit=1)
+        if existing:
+            return {'material_code': material_code, 'status': 'error', 'duplicate': True,
+                    'receipt_id': existing.id,
+                    'error': f'Delivery "{delivery_number}" for material "{material_code}"'
+                             f'{f" (LPO {lpo_number})" if lpo_number else ""} was already received '
+                             f'- the quantity was NOT added again.'}
+
+        create_if_missing = self._to_bool(item.get('create_if_missing', create_default))
+        material_name = (item.get('material_name') or '').strip()
 
         product = self._find_product(material_code)
-        if not product:
+        if product and not product.active:
             return {'material_code': material_code, 'status': 'error',
-                    'error': f'No product found for material_code "{material_code}". '
-                             f'No product is auto-created - double check the code.'}
+                    'error': f'Product "{product.display_name}" for material_code "{material_code}" '
+                             f'is archived in Odoo. Restore it in Odoo before pushing stock, '
+                             f'or use a different code.'}
+        creating = False
+        if not product:
+            if not create_if_missing:
+                return {'material_code': material_code, 'status': 'error',
+                        'error': f'No product found for material_code "{material_code}" and '
+                                 f'"create_if_missing" is false.'}
+            if not material_name:
+                return {'material_code': material_code, 'status': 'error',
+                        'error': 'No product exists for this material_code yet - "material_name" '
+                                 'is required to create it.'}
+            creating = True
 
-        # Optional verification-only check: flag a mismatch, never auto-rename.
-        warning = None
-        material_name = item.get('material_name')
-        if material_name and product.name and material_name.strip().lower() != product.name.strip().lower():
-            warning = (f'Product name mismatch: LS400 sent "{material_name}", Odoo has "{product.name}". '
-                       f'Quantity was still updated - verify material_code is correct if this is unexpected.')
+        warnings = []
+        category_created = False
+        price_updated = False
+        qty_before = 0.0
+        receipt = None
+
+        # Optional verification-only check on existing products: flag a mismatch, never auto-rename.
+        if product and material_name and product.name \
+                and material_name.lower() != product.name.strip().lower():
+            warnings.append(f'Product name mismatch: AS400 sent "{material_name}", Odoo has "{product.name}". '
+                            f'Quantity was still added - verify material_code is correct if this is unexpected.')
 
         location_code = item.get('location_code')
         location = request.env['stock.location'].sudo()
@@ -93,12 +258,29 @@ class As400Controller(http.Controller):
             return {'material_code': material_code, 'status': 'error',
                     'error': 'No location specified and no default location configured for this company.'}
 
-        lpo_number = item.get('lpo_number')
-        before_move_ids = set(request.env['stock.move'].sudo().search(
-            [('product_id', '=', product.id)]).ids)
+        try:
+            unit_cost = float(item.get('cost_price') or 0.0)
+        except (TypeError, ValueError):
+            unit_cost = 0.0
+
+        before_move_ids = set()
+        if product:
+            before_move_ids = set(request.env['stock.move'].sudo().search(
+                [('product_id', '=', product.id)]).ids)
 
         try:
             with request.env.cr.savepoint():
+                # Product creation, price update, stock increase and the receipt record
+                # share one savepoint: if any step fails, none of them is kept.
+                if creating:
+                    product, create_warnings, category_created = self._create_product(
+                        company, item, material_code, material_name)
+                    warnings.extend(create_warnings)
+                else:
+                    price_warnings, price_updated = self._update_product_prices(
+                        product, company, item)
+                    warnings.extend(price_warnings)
+
                 quant = request.env['stock.quant'].sudo().with_company(company).search([
                     ('product_id', '=', product.id),
                     ('location_id', '=', location.id),
@@ -110,30 +292,64 @@ class As400Controller(http.Controller):
                         'location_id': location.id,
                         'company_id': company.id,
                     })
-                quant.inventory_quantity = quantity
+                qty_before = quant.quantity
+                quant.inventory_quantity = qty_before + quantity
                 quant.action_apply_inventory()
 
-                if lpo_number:
-                    new_moves = request.env['stock.move'].sudo().search([
-                        ('product_id', '=', product.id),
-                        ('id', 'not in', list(before_move_ids)),
-                    ])
-                    if new_moves:
-                        new_moves.write({'origin': lpo_number})
+                new_moves = request.env['stock.move'].sudo().search([
+                    ('product_id', '=', product.id),
+                    ('id', 'not in', list(before_move_ids)),
+                ])
+                if new_moves:
+                    origin = f'Delivery {delivery_number}'
+                    if lpo_number:
+                        origin += f' / LPO {lpo_number}'
+                    new_moves.write({'origin': origin})
+
+                receipt = Receipt.create({
+                    'company_id': company.id,
+                    'delivery_number': delivery_number,
+                    'delivery_date': delivery_date,
+                    'lpo_number': lpo_number,
+                    'material_code': material_code,
+                    'material_name': material_name or product.name,
+                    'product_id': product.id,
+                    'quantity': quantity,
+                    'quantity_before': qty_before,
+                    'quantity_after': qty_before + quantity,
+                    'location_id': location.id,
+                    'unit_cost': unit_cost,
+                    'product_created': creating,
+                    'move_ids': [(6, 0, new_moves.ids)],
+                    'note': ' | '.join(warnings) or False,
+                })
         except Exception as exc:
             return {'material_code': material_code, 'status': 'error', 'error': str(exc)}
+
+        def _num(value):
+            return int(value) if float(value).is_integer() else value
 
         result = {
             'material_code': material_code,
             'status': 'ok',
             'product': product.display_name,
             'location': location.complete_name,
-            'quantity_set': quantity,
+            'delivery_number': delivery_number,
+            'delivery_date': fields.Date.to_string(delivery_date),
+            'quantity_added': quantity,
+            'quantity_on_hand': _num(qty_before + quantity),
+            'receipt_id': receipt.id,
         }
         if lpo_number:
             result['lpo_number'] = lpo_number
-        if warning:
-            result['warning'] = warning
+        if creating:
+            result['product_created'] = True
+            if category_created:
+                result['category_created'] = True
+        if price_updated:
+            result['price_updated'] = True
+        if warnings:
+            result['warning'] = ' | '.join(warnings)
         return result
 
     # ------------------------------------------------------------------
@@ -159,12 +375,16 @@ class As400Controller(http.Controller):
 
         if not items:
             msg = {'error': 'Provide either {"updates": [...]} with one or more items, '
-                             'or a single {"material_code": ..., "quantity": ...} object.'}
+                            'or a single {"material_code": ..., "quantity": ...} object.'}
             Log.log('inbound', '/api/as400/stock/update', company=company,
                     request_payload=payload, status='error', error_message=msg['error'])
             return self._json(msg, 400)
 
-        results = [self._apply_single_stock_update(config, company, item) for item in items]
+        top = payload if isinstance(payload, dict) else {}
+        create_default = self._to_bool(top.get('create_if_missing', True))
+        defaults = {k: top.get(k) for k in ('delivery_number', 'delivery_date', 'lpo_number')}
+        results = [self._apply_single_stock_update(config, company, item, create_default, defaults)
+                   for item in items]
         error_count = sum(1 for r in results if r['status'] == 'error')
 
         response = {
@@ -220,7 +440,7 @@ class As400Controller(http.Controller):
                 'move_id': move.id,
                 'date': fields.Datetime.to_string(move.date),
                 'material_code': move.product_id.as400_material_code
-                                  or move.product_id.default_code or '',
+                                 or move.product_id.default_code or '',
                 'product_name': move.product_id.display_name,
                 'quantity': move.product_uom_qty,
                 'uom': move.product_uom.name,
@@ -300,6 +520,7 @@ class As400Controller(http.Controller):
         Log.log('inbound', '/api/as400/invoices', company=company,
                 request_payload=dict(kwargs), response_payload=response, status='success')
         return self._json(response, 200)
+
     # ------------------------------------------------------------------
     # 4) LS400 -> Odoo : push a new/updated asset
     # ------------------------------------------------------------------

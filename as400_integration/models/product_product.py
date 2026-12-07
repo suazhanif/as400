@@ -10,10 +10,9 @@ class ProductProduct(models.Model):
              'If left empty, the Internal Reference and Barcode are used as a fallback '
              'when matching an inbound AS400 call to a product.')
 
-    _sql_constraints = [
-        ('as400_material_code_uniq', 'unique(as400_material_code)',
-         'This AS400 Material Code is already assigned to another product.'),
-    ]
+    _as400_material_code_uniq = models.Constraint(
+        'UNIQUE(as400_material_code)',
+        'This AS400 Material Code is already assigned to another product.')
 
 
 class ProductTemplate(models.Model):
